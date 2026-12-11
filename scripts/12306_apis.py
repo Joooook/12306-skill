@@ -24,6 +24,10 @@ API_BASE = "https://kyfw.12306.cn"
 SEARCH_API_BASE = "https://search.12306.cn"
 WEB_URL = "https://www.12306.cn/index/"
 LCQUERY_INIT_URL = "https://kyfw.12306.cn/otn/lcQuery/init"
+LCQUERY_API = "/otn/lcQuery/queryG"
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+SESSION = requests.Session()
+SESSION.headers.update({"User-Agent": USER_AGENT})
 
 MISSING_STATIONS = [{"station_id":"@cdd","station_name":"成  都东","station_code":"WEI","station_pinyin":"chengdudong","station_short":"cdd","station_index":"","code":"1707","city":"成都","r1":"","r2":""}]
 
@@ -50,8 +54,9 @@ def get_cookie() -> dict[str, str] | None:
     if COOKIES: return COOKIES
     url = f"{API_BASE}/otn/leftTicket/init"
     try:
-        response = requests.get(url)
+        response = SESSION.get(url, timeout=20)
         cookies = response.cookies.get_dict()
+        cookies.update({k: v for k, v in SESSION.cookies.get_dict().items() if k not in cookies})
         COOKIES = cookies
         return cookies
     except Exception as error:
@@ -357,7 +362,9 @@ def make_12306_request(url: str, scheme: dict[str, str] | None = None, cookies: 
     query = urlencode(scheme)
     full_url = f"{url}?{query}" if query else url
     try:
-        response = requests.get(full_url, cookies=cookies, headers=headers)
+        merged_headers = {"User-Agent": USER_AGENT, "Referer": f"{API_BASE}/otn/leftTicket/init"}
+        merged_headers.update(headers)
+        response = SESSION.get(full_url, cookies=cookies, headers=merged_headers, timeout=20)
         if return_text:
             return response.text
         return response.json()
@@ -382,16 +389,18 @@ def get_stations() -> dict[str, dict[str, str]]:
 
 
 def get_lc_query_path() -> str:
-    html = make_12306_request(LCQUERY_INIT_URL, return_text=True)
-    if html is None or not isinstance(html, str): raise RuntimeError("Error: get 12306 web page failed.")
-    match = re.search(r" var lc_search_url = '(.+?)'", html)
-    if not match: raise RuntimeError("Error: get station name js file failed.")
-    return match.group(1)
+    """中转查询接口路径。
+
+    原先从 /otn/lcQuery/init 页面里正则抠 `var lc_search_url = '...'`,
+    但该页面现在会被 302 到登录页（body class="page-login"），正则永远失败,
+    导致 init() 直接抛错、整个脚本连站点查询都跑不了。这里直接返回已知接口。
+    """
+    return LCQUERY_API
 
 
 def init() -> None:
     global STATIONS, CITY_STATIONS, CITY_CODES, NAME_STATIONS, LCQUERY_PATH
-    lcquery_path_cache_file = os.path.join(__file__, "..", "lcquery_path")
+    lcquery_path_cache_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lcquery_path")
     if os.path.exists(lcquery_path_cache_file) and os.path.getmtime(lcquery_path_cache_file) > time.time() - 86400: # 缓存一天
         with open(lcquery_path_cache_file, "r", encoding="utf-8") as f:
             LCQUERY_PATH = f.read()
@@ -400,10 +409,18 @@ def init() -> None:
         with open(lcquery_path_cache_file, "w", encoding="utf-8") as f:
             f.write(LCQUERY_PATH)
     
-    stations_cache_file = os.path.join(__file__, "..", "stations.json")
+    stations_cache_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "stations.json")
     if os.path.exists(stations_cache_file) and os.path.getmtime(stations_cache_file) > time.time() - 86400: # 缓存一天
-        with open(stations_cache_file, "r", encoding="utf-8") as f:
-            STATIONS = json.load(f)
+        # 缓存只当数据用，但被本地其他进程写坏/写脏时不要连带整个 skill 崩掉
+        try:
+            with open(stations_cache_file, "r", encoding="utf-8") as f:
+                STATIONS = json.load(f)
+            if not isinstance(STATIONS, dict) or not STATIONS:
+                raise ValueError("stations.json 结构异常")
+        except Exception:
+            STATIONS = get_stations()
+            with open(stations_cache_file, "w", encoding="utf-8") as f:
+                json.dump(STATIONS, f, ensure_ascii=False)
     else:
         STATIONS = get_stations()
         with open(stations_cache_file, "w", encoding="utf-8") as f:
@@ -430,12 +447,12 @@ def tool_get_current_date() -> str:
 
 def tool_refresh_cache() -> str:
     """手动刷新站点与查询路径缓存，强制重新执行一次初始化流程。"""
-    lcquery_path_cache_file = os.path.join(__file__, "..", "lcquery_path")
+    lcquery_path_cache_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lcquery_path")
     LCQUERY_PATH = get_lc_query_path()
     with open(lcquery_path_cache_file, "w", encoding="utf-8") as f:
         f.write(LCQUERY_PATH)
     
-    stations_cache_file = os.path.join(__file__, "..", "stations.json")
+    stations_cache_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "stations.json")
     STATIONS = get_stations()
     with open(stations_cache_file, "w", encoding="utf-8") as f:
         json.dump(STATIONS, f, ensure_ascii=False)
@@ -559,6 +576,21 @@ def tool_get_interline_tickets(
         return "Error: Get cookie failed. Check your network."
 
     query_url = f"{API_BASE}{LCQUERY_PATH}"
+    # 单需求的站内中转：未登录查不到数据，后端会回登录页 HTML -> 给一条明确提示
+    probe = SESSION.get(f"{API_BASE}/otn/lcQuery/queryG", params={
+        "train_date": date,
+        "from_station_telecode": from_station_code,
+        "to_station_telecode": to_station_code,
+        "middle_station": middle_station_code or "",
+        "result_index": "0", "can_query": "Y",
+        "isShowWZ": "Y" if show_wz else "N",
+        "purpose_codes": "00", "channel": "E",
+    }, headers={"Accept": "application/json, text/javascript, */*; q=0.01",
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": f"{API_BASE}/otn/leftTicket/init"}, cookies=cookies, timeout=20)
+    if not probe.text.strip().startswith("{"):
+        return ("Error: 12306 中转查询需要登录态 —— 该接口对未登录请求返回登录页，"
+                "脚本无法自动完成。改用 get-tickets 查直达，或让用户手动在 12306 网页/App 上看中转方案。")
     limited_num = int(limited_num)
     interline_data: list[dict[str, Any]] = []
     query_params = {

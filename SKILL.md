@@ -5,11 +5,32 @@ description: 使用 Python 脚本调用 12306 接口，查询车票、车站和�
 
 # 12306 Skill
 
+查询中国铁路 12306 的车次、余票、经停、车站编码。只读，不涉及登录与购票。
+
+## 本机落地位置（重要）
+
+脚本在 `/opt/data/skills/travel/12306-skill/`，**不用先 cd**，直接绝对路径调用：
+
+```bash
+python3 /opt/data/skills/travel/12306-skill/scripts/12306_apis.py <tool-name> [--arg value ...]
+```
+
+缓存文件（`stations.json`、`lcquery_path`）落在 skill 根目录，有效期 1 天，别手动删。
+
 ## Quick Start
 
-- 先进入目录：`12306-skill`
-- 查看可用工具：`python scripts/12306_apis.py list-tools`
-- 调用工具：`python scripts/12306_apis.py <tool-name> [--arg value ...]`
+- 查当前日期：`get-current-date`（相对日期先问它，别自己算）
+- 查城市所有车站：`get-stations-code-in-city --city "北京"`
+- 查直达余票：`get-tickets --date YYYY-MM-DD --from_station 北京 --to_station 上海`
+- 查车次经停：`get-train-route-stations --train_code G547 --depart_date YYYY-MM-DD`
+
+## 硬约束（踩过的坑）
+
+1. **必须限流**：不加 `--train_filter_flags`（G/D/Z/T/K 组合）和 `--limited_num`，一次查询会把整天几十趟车全吐出来。默认带上这两个参数。
+2. **`date` 不能早于今天**（Asia/Shanghai），查历史车次会直接报错。
+3. **中转查询不可用**：`get-interline-tickets` 依赖的 `/otn/lcQuery/queryG` 对未登录请求返回登录页 HTML，脚本已改成返回明确提示。要中转方案就让用户自己在 12306 网页/App 看，不要反复重试。
+4. 站名可传中文站名（`北京南`）或电报码（`VNP`）；只传城市名（`北京`）时脚本自己选代表站。
+5. 上游脚本本身有三个 bug（已在本机修复，更新上游时别覆盖掉）：`__file__` 直接拼路径、init 页正则失效、缺 UA/session。修复细节见下方"本机修补记录"。
 
 ## Tool Commands
 
@@ -94,13 +115,34 @@ description: 使用 Python 脚本调用 12306 接口，查询车票、车站和�
 ## Args Examples
 
 ```bash
-python scripts/12306_apis.py get-current-date
-python scripts/12306_apis.py get-stations-code-in-city --city "北京"
-python scripts/12306_apis.py get-tickets --date "2026-03-09" --from_station "北京" --to_station "上海" --train_filter_flags "G" --format text
-python scripts/12306_apis.py get-interline-tickets --date "2026-03-09" --from_station "成都" --to_station "广州" --limited_num 5
-python scripts/12306_apis.py get-train-route-stations --train_code "G1033" --depart_date "2026-03-09"
+B=/opt/data/skills/travel/12306-skill/scripts/12306_apis.py
+python3 $B get-current-date
+python3 $B get-stations-code-in-city --city "北京"
+python3 $B get-tickets --date "2026-12-15" --from_station "北京" --to_station "上海" --train_filter_flags "G" --limited_num 8 --sort_flag startTime --format text
+python3 $B get-train-route-stations --train_code "G547" --depart_date "2026-12-15"
 ```
 
 ## Execution Rules
 
 - 请尽量使用接口的筛选功能，来筛选必要的信息，以此节省Token。
+
+## 安全边界（2026-12-11 审查结论）
+
+- **不接触凭证**：只读查询，不登录、不使用任何 token/cookie 以外的隐私数据。脚本自取的 JSESSIONID 是匿名会话，进程退出即废弃，不落盘。
+- **数据出站仅限 4 个 12306 官方域**：`kyfw.12306.cn`、`search.12306.cn`、`www.12306.cn`（第三个只用来抓站名字典）。没有任何第三方上报、埋点、遥测。
+- **无代码执行面**：全文无 `eval` / `exec` / `subprocess` / `__import__` / `pickle`。参数（站名、日期）只做字典查表和 `urlencode`，f-string 里的站名不会被求值（已用 `{__import__("os").system(...)}` 探针实测确认）。
+- **写盘只有两个文件**，都在 skill 根目录、700 权限：`stations.json`（站名字典）和 `lcquery_path`（一行常量）。无路径穿越。
+- **缓存已被当外部输入处理**：`stations.json` 加载失败或结构异常时自动重抓，不会让 skill 崩掉。
+- 上游仓库全貌只有 4 个文件，无 `.github`、无安装脚本、无 postinstall 钩子。
+- 运行时副作用：每次查询会向 12306 发 1~3 个匿名 GET。频率过高可能触发 12306 IP 限流（返回空结果或验证码页），不是安全问题但会影响可用性——不要拿它做高频轮询。
+
+## 本机修补记录（2026-12-11）
+
+上游 v0.1.0 在本机开箱不可用，已直接改 `scripts/12306_apis.py`，四处：
+
+1. `os.path.join(__file__, "..", ...)` → `os.path.dirname(os.path.abspath(__file__))`。原写法把 `__file__` 当目录拼，Python 3.14 下直接 `NotADirectoryError`，任何命令都跑不起来。
+2. `get_lc_query_path()` 原来正则在 `/otn/lcQuery/init` 页里抠 `var lc_search_url = '...'`。该页现已 302 到登录页，正则永远失败、`init()` 抛错连累所有命令。现改为直接返回常量 `/otn/lcQuery/queryG`。
+3. 全局 `SESSION` + 固定 `User-Agent` + `Referer` + `timeout=20`。原代码裸 `requests.get` 无 UA 无超时。
+4. `get-interline-tickets` 加了预检：接口回 HTML（登录墙）时直接返回明确错误，不再走到 JSON 解析炸栈。
+
+更新上游时这四处要重新打，或直接不更新。
