@@ -1,29 +1,34 @@
 ﻿#!/usr/bin/env python3
-"""Standalone 12306 skill backend.
-This module mirrors all function names from 12306-mcp/src/index.ts and provides CLI access for each original MCP tool.
-"""
+"""Standalone CLI for the 12306 query tools."""
 
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
-import os
 import re
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import cmp_to_key
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Callable, Literal
-from urllib.parse import urlencode
-from zoneinfo import ZoneInfo
+from urllib.parse import urljoin
 
 import requests
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 API_BASE = "https://kyfw.12306.cn"
 SEARCH_API_BASE = "https://search.12306.cn"
 WEB_URL = "https://www.12306.cn/index/"
-LCQUERY_INIT_URL = "https://kyfw.12306.cn/otn/lcQuery/init"
+TICKETS_INIT_URL = f"{API_BASE}/otn/leftTicket/init"
+SHANGHAI = timezone(timedelta(hours=8))
+CACHE_DIR = Path(__file__).resolve().parent
+STATION_CACHE = CACHE_DIR / "stations.json"
+SESSION = requests.Session()
+SESSION.headers.update({"Accept-Language": "zh-CN,zh;q=0.9", "User-Agent": "Mozilla/5.0"})
 
 MISSING_STATIONS = [{"station_id":"@cdd","station_name":"成  都东","station_code":"WEI","station_pinyin":"chengdudong","station_short":"cdd","station_index":"","code":"1707","city":"成都","r1":"","r2":""}]
 
@@ -38,26 +43,6 @@ STATIONS: dict[str, dict[str, str]] = {}
 CITY_STATIONS: dict[str, list[dict[str, str]]] = {}
 CITY_CODES: dict[str, dict[str, str]] = {}
 NAME_STATIONS: dict[str, dict[str, str]] = {}
-LCQUERY_PATH = ""
-COOKIES = None
-
-def format_cookies(cookies: dict[str, str]) -> str:
-    return "; ".join([f"{key}={value}" for key, value in cookies.items()])
-
-
-def get_cookie() -> dict[str, str] | None:
-    global COOKIES
-    if COOKIES: return COOKIES
-    url = f"{API_BASE}/otn/leftTicket/init"
-    try:
-        response = requests.get(url)
-        cookies = response.cookies.get_dict()
-        COOKIES = cookies
-        return cookies
-    except Exception as error:
-        print(f"Error get cookie: {error}", file=sys.stderr)
-        return None
-
 
 def parse_station_code(station: str) -> str | None:
     if re.fullmatch(r"[A-Z]+", station or "") and station in STATIONS:
@@ -99,85 +84,134 @@ def parse_route_stations_info(route_stations_data: list[dict[str, Any]]) -> list
 
 
 def parse_tickets_data(raw_data: list[str]) -> list[dict[str, Any]]:
-    result: list[dict[str, Any]] = []
+    result = []
     for item in raw_data:
         values = item.split("|")
-        entry: dict[str, Any] = {}
-        for index, key in enumerate(TICKET_DATA_KEYS):
-            entry[key] = values[index]
-        result.append(entry)
+        if len(values) < 14:
+            raise ValueError("12306 余票记录缺少必要字段。")
+        result.append(dict(zip(TICKET_DATA_KEYS, values)))
     return result
 
 
-def _parse_start_train_date(date_str: str) -> datetime:
-    return datetime.strptime(date_str, "%Y%m%d")
+def sale_note(ticket: dict[str, Any]) -> str:
+    if ticket.get("canWebBuy") != "IS_TIME_NOT_BUY":
+        return ""
+    # 暂停发售与未到起售时间共用 IS_TIME_NOT_BUY。
+    hint = re.sub(r"<[^>]*>", " ", ticket.get("button_text_info") or "").strip()
+    if "暂停" in hint or "停运" in hint:
+        return hint
+    raw = ticket.get("sale_time") or ""
+    if re.fullmatch(r"\d{12}", raw):
+        try:
+            start = datetime.strptime(raw, "%Y%m%d%H%M")
+            return f"尚未开售，起售时间 {start:%Y-%m-%d %H:%M}"
+        except ValueError:
+            pass
+    return hint if hint and hint != "预订" else "暂不可售，请以 12306 为准"
 
 
+def standby_note(ticket: dict[str, Any]) -> str:
+    limit = ticket.get("houbu_seat_limit") or ""
+    if limit:
+        names = [SEAT_TYPES.get(code, {}).get("name", code) for code in limit]
+        return "候补受限席别：" + "、".join(names)
+    if ticket.get("houbu_train_flag") == "1":
+        return "候补能否提交请以 12306 为准"
+    return ""
 
 
-def parse_tickets_info(tickets_data: list[dict[str, Any]], map: dict[str, str]) -> list[dict[str, Any]]:
-    result: list[dict[str, Any]] = []
-    for ticket in tickets_data:
-        prices = extract_prices(ticket.get("yp_info_new", ""), ticket.get("seat_discount_info", ""), ticket)
-        dw_flag = extract_dw_flags(ticket.get("dw_flag", ""))
-        start_hours, start_minutes = [int(x) for x in ticket["start_time"].split(":")]
-        duration_hours, duration_minutes = [int(x) for x in ticket["lishi"].split(":")]
-        start_date = _parse_start_train_date(ticket["start_train_date"]).replace(hour=start_hours, minute=start_minutes)
-        arrive_date = start_date + timedelta(hours=duration_hours, minutes=duration_minutes)
-        result.append({
-            "train_no": ticket.get("train_no"),
-            "start_date": start_date.strftime("%Y-%m-%d"),
-            "arrive_date": arrive_date.strftime("%Y-%m-%d"),
-            "start_train_code": ticket.get("station_train_code"),
-            "start_time": ticket.get("start_time"),
-            "arrive_time": ticket.get("arrive_time"),
-            "lishi": ticket.get("lishi"),
-            "from_station": map.get(ticket.get("from_station_telecode", ""), ""),
-            "to_station": map.get(ticket.get("to_station_telecode", ""), ""),
-            "from_station_telecode": ticket.get("from_station_telecode"),
-            "to_station_telecode": ticket.get("to_station_telecode"),
-            "prices": prices,
-            "dw_flag": dw_flag
-        })
-    return result
+def parse_ticket(ticket: dict[str, Any], stations: dict[str, str] | None, date: str | None) -> dict[str, Any]:
+    # 过路车的始发日期可能早于乘车日期。用时间差处理 24:00 和跨日行程。
+    day = datetime.strptime(date, "%Y-%m-%d") if date else datetime.strptime(ticket["start_train_date"], "%Y%m%d")
+    hour, minute = map(int, ticket["start_time"].split(":"))
+    hours, minutes = map(int, ticket["lishi"].split(":"))
+    start = day + timedelta(hours=hour, minutes=minute)
+    arrival = start + timedelta(hours=hours, minutes=minutes)
+    price_key = "yp_info_new" if stations is not None else "yp_info"
+    prices = extract_prices(ticket.get(price_key) or "", ticket.get("seat_discount_info") or "", ticket)
+    names = stations or {}
+    return {
+        "train_no": ticket.get("train_no"),
+        "start_train_code": ticket.get("station_train_code"),
+        "start_date": start.date().isoformat(),
+        "arrive_date": arrival.date().isoformat(),
+        "start_time": start.strftime("%H:%M"),
+        "arrive_time": ticket.get("arrive_time"),
+        "lishi": f"{hours:02d}:{minutes:02d}",
+        "from_station": ticket.get("from_station_name") or names.get(ticket.get("from_station_telecode"), ""),
+        "to_station": ticket.get("to_station_name") or names.get(ticket.get("to_station_telecode"), ""),
+        "from_station_telecode": ticket.get("from_station_telecode"),
+        "to_station_telecode": ticket.get("to_station_telecode"),
+        "prices": prices,
+        "dw_flag": extract_dw_flags(ticket.get("dw_flag", "")),
+        "sale_time": ticket.get("sale_time", ""),
+        "canWebBuy": ticket.get("canWebBuy", ""),
+        "button_text_info": ticket.get("button_text_info", ""),
+        "houbu_train_flag": ticket.get("houbu_train_flag", ""),
+        "houbu_seat_limit": ticket.get("houbu_seat_limit", ""),
+        "sale_note": sale_note(ticket),
+        "standby_note": standby_note(ticket),
+    }
+
+
+def parse_tickets_info(tickets_data: list[dict[str, Any]], stations: dict[str, str], date: str | None = None) -> list[dict[str, Any]]:
+    return [parse_ticket(ticket, stations, date) for ticket in tickets_data]
+
 
 def format_ticket_status(num: str) -> str:
+    num = str(num if num is not None else "")
     if num.isdigit():
-        count = int(num)
-        return "无票" if count == 0 else f"剩余{count}张票"
-    if num in ["有", "充足"]:
+        return "无票" if int(num) == 0 else f"剩余{num}张票"
+    if num in ("有", "充足"):
         return "有票"
-    if num in ["无", "--", ""]:
+    if num == "无":
         return "无票"
-    if num == "候补":
-        return "无票需候补"
-    return f"{num}票"
+    if num in ("*", "--", ""):
+        return "余票未知"
+    return num
+
+
+def price_lines(ticket: dict[str, Any]) -> list[str]:
+    lines = []
+    for price in ticket["prices"]:
+        status = "暂不可售" if ticket.get("sale_note") else format_ticket_status(price.get("num"))
+        lines.append(f"{price['seat_name']}: {status} {price['price']}元")
+    return lines
+
+
+def ticket_columns(ticket: dict[str, Any]) -> list[str]:
+    return [
+        ticket["start_train_code"],
+        f"{ticket['from_station']}(telecode:{ticket['from_station_telecode']})",
+        f"{ticket['to_station']}(telecode:{ticket['to_station_telecode']})",
+        ticket["start_time"], ticket["arrive_time"], ticket["lishi"],
+    ]
 
 
 def format_tickets_info(tickets_info: list[dict[str, Any]]) -> str:
     if not tickets_info:
         return "没有查询到相关车次信息"
-    result = "车次|出发站 -> 到达站|出发时间 -> 到达时间|历时\n"
-    for ticket_info in tickets_info:
-        info = f"{ticket_info['start_train_code']} {ticket_info['from_station']}(telecode:{ticket_info['from_station_telecode']}) -> {ticket_info['to_station']}(telecode:{ticket_info['to_station_telecode']}) {ticket_info['start_time']} -> {ticket_info['arrive_time']} 历时：{ticket_info['lishi']}"
-        for price in ticket_info["prices"]:
-            info += f"\n- {price['seat_name']}: {format_ticket_status(price.get('num', ''))} {price['price']}元"
-        result += info + "\n"
-    return result
+    lines = ["车次|出发站 -> 到达站|出发时间 -> 到达时间|历时"]
+    for ticket in tickets_info:
+        code, origin, destination, start, arrival, duration = ticket_columns(ticket)
+        lines.append(f"{code} {origin} -> {destination} {start} -> {arrival} 历时：{duration}")
+        for note in (ticket.get("sale_note"), ticket.get("standby_note")):
+            if note:
+                lines.append(f"- {note}")
+        lines.extend(f"- {line}" for line in price_lines(ticket))
+    return "\n".join(lines)
 
 
 def format_tickets_info_csv(tickets_info: list[dict[str, Any]]) -> str:
-    if not tickets_info:
-        return "没有查询到相关车次信息"
-    result = "车次,出发站,到达站,出发时间,到达时间,历时,票价,特色标签\n"
-    for ticket_info in tickets_info:
-        line = f"{ticket_info['start_train_code']},{ticket_info['from_station']}(telecode:{ticket_info['from_station_telecode']}),{ticket_info['to_station']}(telecode:{ticket_info['to_station_telecode']}),{ticket_info['start_time']},{ticket_info['arrive_time']},{ticket_info['lishi']},["
-        for price in ticket_info["prices"]:
-            line += f"{price['seat_name']}: {format_ticket_status(str(price.get('num', '')))}{price['price']}元,"
-        tags = "/" if not ticket_info["dw_flag"] else "&".join(ticket_info["dw_flag"])
-        line += f"],{tags}"
-        result += line + "\n"
-    return result
+    output = io.StringIO()
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(["车次", "出发站", "到达站", "出发时间", "到达时间", "历时", "票价", "特色标签", "起售提示", "候补提示"])
+    for ticket in tickets_info:
+        writer.writerow([
+            *ticket_columns(ticket), ", ".join(price_lines(ticket)), "&".join(ticket["dw_flag"]) or "/",
+            ticket.get("sale_note", ""), ticket.get("standby_note", ""),
+        ])
+    return output.getvalue().rstrip("\n")
 
 
 def format_route_stations_info(route_stations_info: list[dict[str, Any]]) -> str:
@@ -255,27 +289,43 @@ def filter_tickets_info(tickets_info: list[dict[str, Any]], train_filter_flags: 
     return result if limited_num == 0 else result[:limited_num]
 
 
-def parse_interlines_ticket_info(interline_tickets_data: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    result: list[dict[str, Any]] = []
-    for ticket in interline_tickets_data:
-        prices = extract_prices(ticket.get("yp_info", ""), ticket.get("seat_discount_info", ""), ticket)
-        start_hours, start_minutes = [int(x) for x in ticket["start_time"].split(":")]
-        duration_hours, duration_minutes = [int(x) for x in ticket["lishi"].split(":")]
-        start_date = _parse_start_train_date(ticket["start_train_date"]).replace(hour=start_hours, minute=start_minutes)
-        arrive_date = start_date + timedelta(hours=duration_hours, minutes=duration_minutes)
-        result.append({"train_no": ticket.get("train_no"),"start_train_code": ticket.get("station_train_code"),"start_date": start_date.strftime("%Y-%m-%d"),"arrive_date": arrive_date.strftime("%Y-%m-%d"),"start_time": ticket.get("start_time"),"arrive_time": ticket.get("arrive_time"),"lishi": ticket.get("lishi"),"from_station": ticket.get("from_station_name"),"to_station": ticket.get("to_station_name"),"from_station_telecode": ticket.get("from_station_telecode"),"to_station_telecode": ticket.get("to_station_telecode"),"prices": prices,"dw_flag": extract_dw_flags(ticket.get("dw_flag", ""))})
-    return result
-
-
 def parse_interlines_info(interline_data: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    result: list[dict[str, Any]] = []
-    for ticket in interline_data:
-        interline_tickets = parse_interlines_ticket_info(ticket.get("fullList", []))
-        result.append({"lishi": extract_lishi(ticket.get("all_lishi", "")),"start_time": ticket.get("start_time"),"start_date": ticket.get("train_date"),"middle_date": ticket.get("middle_date"),"arrive_date": ticket.get("arrive_date"),"arrive_time": ticket.get("arrive_time"),"from_station_code": ticket.get("from_station_code"),"from_station_name": ticket.get("from_station_name"),"middle_station_code": ticket.get("middle_station_code"),"middle_station_name": ticket.get("middle_station_name"),"end_station_code": ticket.get("end_station_code"),"end_station_name": ticket.get("end_station_name"),"start_train_code": interline_tickets[0]["start_train_code"] if interline_tickets else "","first_train_no": ticket.get("first_train_no"),"second_train_no": ticket.get("second_train_no"),"train_count": ticket.get("train_count"),"ticketList": interline_tickets,"same_station": ticket.get("same_station") == "0","same_train": ticket.get("same_train") == "Y","wait_time": ticket.get("wait_time")})
+    result = []
+    for row in interline_data:
+        legs = [
+            parse_ticket(ticket, None, row.get("train_date" if i == 0 else "middle_date"))
+            for i, ticket in enumerate(row.get("fullList") or [])
+        ]
+        if not legs:
+            continue
+        result.append({
+            "lishi": extract_lishi(row["all_lishi"]),
+            "start_time": legs[0]["start_time"],
+            "start_date": legs[0]["start_date"],
+            "middle_date": row.get("middle_date"),
+            "arrive_date": row.get("arrive_date"),
+            "arrive_time": row.get("arrive_time"),
+            "from_station_code": row.get("from_station_code"),
+            "from_station_name": row.get("from_station_name"),
+            "middle_station_code": row.get("middle_station_code"),
+            "middle_station_name": row.get("middle_station_name"),
+            "end_station_code": row.get("end_station_code"),
+            "end_station_name": row.get("end_station_name"),
+            "start_train_code": legs[0]["start_train_code"],
+            "first_train_no": row.get("first_train_no"),
+            "second_train_no": row.get("second_train_no"),
+            "train_count": row.get("train_count"),
+            "ticketList": legs,
+            "same_station": row.get("same_station") == "0",
+            "same_train": row.get("same_train") == "Y",
+            "wait_time": row.get("wait_time"),
+        })
     return result
 
 
 def format_interlines_info(interlines_info: list[dict[str, Any]]) -> str:
+    if not interlines_info:
+        return "没有查询到相关中转方案"
     result = "出发时间 -> 到达时间 | 出发车站 -> 中转车站 -> 到达车站 | 换乘标志 |换乘等待时间| 总历时\n\n"
     for interlineInfo in interlines_info:
         line = f"{interlineInfo['start_date']} {interlineInfo['start_time']} -> {interlineInfo['arrive_date']} {interlineInfo['arrive_time']} | {interlineInfo['from_station_name']} -> {interlineInfo['middle_station_name']} -> {interlineInfo['end_station_name']} | "
@@ -298,12 +348,10 @@ def parse_stations_data(raw_data: str) -> dict[str, dict[str, str]]:
 
 
 def extract_lishi(all_lishi: str) -> str:
-    match = re.search(r"(?:(\d+)小时)?(\d+?)分钟", all_lishi)
-    if not match:
-        raise ValueError("extractLishi失败，没有匹配到关键词")
-    hour = match.group(1)
-    minute = match.group(2)
-    return f"00:{minute}" if not hour else f"{hour.zfill(2)}:{minute}"
+    match = re.fullmatch(r"(?:(\d+)小时)?(?:(\d+)分钟)?", all_lishi.strip())
+    if not match or not match.group():
+        raise ValueError(f"无法识别中转总历时：{all_lishi}")
+    return f"{int(match[1] or 0):02d}:{int(match[2] or 0):02d}"
 
 
 def extract_prices(yp_info: str, seat_discount_info: str, ticket_data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -344,70 +392,129 @@ def extract_dw_flags(dw_flag_str: str) -> list[str]:
     return result
 
 
-def check_date(date: str) -> bool:
-    timezone = ZoneInfo("Asia/Shanghai")
-    now = datetime.now(timezone).replace(hour=0, minute=0, second=0, microsecond=0)
-    input_date = datetime.fromisoformat(date).astimezone(timezone).replace(hour=0, minute=0, second=0, microsecond=0)
-    return input_date >= now
-
-
-def make_12306_request(url: str, scheme: dict[str, str] | None = None, cookies: dict[str, str] | None = None, headers: dict[str, str] | None = None, return_text: bool = False) -> Any:
-    scheme = scheme or {}
-    headers = headers or {}
-    query = urlencode(scheme)
-    full_url = f"{url}?{query}" if query else url
+def validate_date(value: str, *, allow_past: bool = False) -> None:
     try:
-        response = requests.get(full_url, cookies=cookies, headers=headers)
-        if return_text:
-            return response.text
-        return response.json()
-    except Exception as error:
-        print(f"Error making 12306 request: {error}", file=sys.stderr)
-        return None
+        date = datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError:
+        raise ValueError("日期必须是有效的 YYYY-MM-DD。") from None
+    if date.isoformat() != value:
+        raise ValueError("日期格式必须为 YYYY-MM-DD。")
+    if not allow_past and date < datetime.now(SHANGHAI).date():
+        raise ValueError("出发日期不能早于今天（北京时间）。")
+
+
+def make_12306_request(url: str, scheme: dict[str, str] | None = None, *, return_text: bool = False) -> Any:
+    headers = {"Referer": TICKETS_INIT_URL} if url.startswith(API_BASE + "/") else {}
+    try:
+        response = SESSION.get(url, params=scheme, headers=headers, timeout=15)
+        response.raise_for_status()
+    except requests.RequestException as error:
+        raise RuntimeError(f"请求 12306 失败（{type(error).__name__}）：{url}") from error
+    if return_text:
+        return response.text
+    try:
+        result = response.json()
+    except ValueError as error:
+        raise RuntimeError("12306 未返回 JSON，可能跳转到了登录页或服务暂不可用。") from error
+    if not isinstance(result, dict):
+        raise RuntimeError("12306 返回的数据格式异常。")
+    return result
+
+
+def read_cache(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
+def write_cache(path: Path, content: str, *, required: bool = False) -> None:
+    pending = None
+    try:
+        with NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as temp:
+            pending = Path(temp.name)
+            temp.write(content)
+        pending.replace(path)
+    except OSError as error:
+        if pending:
+            pending.unlink(missing_ok=True)
+        if required:
+            raise
+        print(f"警告：无法写入 {path.name}，本次使用内存数据。{error}", file=sys.stderr)
+
+
+def query_paths(*, refresh: bool = False) -> tuple[str, str]:
+    # 取 Cookie 的同一次请求也提供直达和中转路径，页面缺字段时才使用缓存。
+    html = make_12306_request(TICKETS_INIT_URL, return_text=True)
+    paths = []
+    for key, filename, prefix in (
+        ("CLeftTicketUrl", "ticket_path", "leftTicket/query"),
+        ("lc_search_url", "lcquery_path", "/lcquery/query"),
+    ):
+        cache = CACHE_DIR / filename
+        cached = read_cache(cache)
+        match = re.search(rf"""\b{key}\s*=\s*['"]({prefix}[A-Za-z0-9]*)['"]""", html)
+        if match:
+            path = match.group(1)
+            if refresh or path != cached:
+                write_cache(cache, path, required=refresh)
+        elif refresh:
+            raise RuntimeError(f"余票页缺少 {key}，未刷新对应缓存。")
+        elif re.fullmatch(prefix + r"[A-Za-z0-9]*", cached):
+            path = cached
+        else:
+            path = prefix + "G"
+        paths.append(path)
+    return paths[0], paths[1]
 
 
 def get_stations() -> dict[str, dict[str, str]]:
     html = make_12306_request(WEB_URL, return_text=True)
-    if html is None or not isinstance(html, str): raise RuntimeError("Error: get 12306 web page failed.")
-    match = re.search(r"\./script/core/common/station_name.+?\.js", html)
-    if not match: raise RuntimeError("Error: get station name js file failed.")
-    station_js = make_12306_request(WEB_URL + match.group(0)[1:], return_text=True)
-    if station_js is None or not isinstance(station_js, str): raise RuntimeError("Error: get station name js file failed.")
-    raw_match = re.search(r"station_names\s*=\s*'([^']+)'", station_js)
-    if not raw_match: raise RuntimeError("Error: parse station names failed.")
-    stations_data = parse_stations_data(raw_match.group(1))
-    for station in MISSING_STATIONS:
-        if station["station_code"] not in stations_data: stations_data[station["station_code"]] = station
-    return stations_data
+    candidates = re.findall(r"""src\s*=\s*['"](\./script/core/common/station_name[\w.-]*\.js(?:\?[^'"]*)?)['"]""", html)
+    for candidate in candidates:
+        try:
+            station_js = make_12306_request(urljoin(WEB_URL, candidate), return_text=True)
+        except RuntimeError:
+            continue
+        match = re.search(r"""station_names\s*=\s*['"]([^'"]+)['"]""", station_js)
+        if match:
+            stations = parse_stations_data(match.group(1))
+            if stations:
+                for station in MISSING_STATIONS:
+                    stations.setdefault(station["station_code"], station)
+                return stations
+    raise RuntimeError("未能从 12306 获取有效的站点数据。")
 
 
-def get_lc_query_path() -> str:
-    html = make_12306_request(LCQUERY_INIT_URL, return_text=True)
-    if html is None or not isinstance(html, str): raise RuntimeError("Error: get 12306 web page failed.")
-    match = re.search(r" var lc_search_url = '(.+?)'", html)
-    if not match: raise RuntimeError("Error: get station name js file failed.")
-    return match.group(1)
+def load_stations(*, refresh: bool = False) -> dict[str, dict[str, str]]:
+    cached = None
+    if not refresh:
+        try:
+            data = json.loads(read_cache(STATION_CACHE))
+            if isinstance(data, dict) and data and all(
+                isinstance(s, dict) and s.get("station_code") == code
+                and isinstance(s.get("city"), str) and isinstance(s.get("station_name"), str)
+                for code, s in data.items()
+            ):
+                cached = data
+                if STATION_CACHE.stat().st_mtime > time.time() - 86400:
+                    return cached
+        except (ValueError, OSError):
+            pass
+    try:
+        stations = get_stations()
+    except RuntimeError:
+        if not cached:
+            raise
+        print("警告：站点更新失败，使用上次有效缓存。", file=sys.stderr)
+        return cached
+    write_cache(STATION_CACHE, json.dumps(stations, ensure_ascii=False), required=refresh)
+    return stations
 
 
-def init() -> None:
-    global STATIONS, CITY_STATIONS, CITY_CODES, NAME_STATIONS, LCQUERY_PATH
-    lcquery_path_cache_file = os.path.join(__file__, "..", "lcquery_path")
-    if os.path.exists(lcquery_path_cache_file) and os.path.getmtime(lcquery_path_cache_file) > time.time() - 86400: # 缓存一天
-        with open(lcquery_path_cache_file, "r", encoding="utf-8") as f:
-            LCQUERY_PATH = f.read()
-    else:
-        LCQUERY_PATH = get_lc_query_path()
-        with open(lcquery_path_cache_file, "w", encoding="utf-8") as f:
-            f.write(LCQUERY_PATH)
-    
-    stations_cache_file = os.path.join(__file__, "..", "stations.json")
-    if os.path.exists(stations_cache_file) and os.path.getmtime(stations_cache_file) > time.time() - 86400: # 缓存一天
-        with open(stations_cache_file, "r", encoding="utf-8") as f:
-            STATIONS = json.load(f)
-    else:
-        STATIONS = get_stations()
-        with open(stations_cache_file, "w", encoding="utf-8") as f:
-            json.dump(STATIONS, f, ensure_ascii=False)
+def init(*, refresh: bool = False) -> None:
+    global STATIONS, CITY_STATIONS, CITY_CODES, NAME_STATIONS
+    STATIONS = load_stations(refresh=refresh)
     city_stations: dict[str, list[dict[str, str]]] = {}
     for station in STATIONS.values():
         city = station.get("city", "")
@@ -425,26 +532,18 @@ def init() -> None:
 
 
 def tool_get_current_date() -> str:
-    return datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+    return datetime.now(SHANGHAI).date().isoformat()
 
 
 def tool_refresh_cache() -> str:
-    """手动刷新站点与查询路径缓存，强制重新执行一次初始化流程。"""
-    lcquery_path_cache_file = os.path.join(__file__, "..", "lcquery_path")
-    LCQUERY_PATH = get_lc_query_path()
-    with open(lcquery_path_cache_file, "w", encoding="utf-8") as f:
-        f.write(LCQUERY_PATH)
-    
-    stations_cache_file = os.path.join(__file__, "..", "stations.json")
-    STATIONS = get_stations()
-    with open(stations_cache_file, "w", encoding="utf-8") as f:
-        json.dump(STATIONS, f, ensure_ascii=False)
-    return "缓存刷新完成：已重新初始化站点数据与 lcquery 路径。"
+    init(refresh=True)
+    query_paths(refresh=True)
+    return "缓存刷新完成：站点数据、直达与中转查询路径。"
 
 
 def tool_get_stations_code_in_city(city: str) -> str:
     if city not in CITY_STATIONS:
-        return "Error: City not found. "
+        raise ValueError(f"未检索到城市 {city}。")
     return json.dumps(CITY_STATIONS[city], ensure_ascii=False)
 
 
@@ -459,14 +558,26 @@ def tool_get_station_code_by_names(station_names: str) -> str:
     result: dict[str, Any] = {}
     for station_name in station_names.split("|"):
         station_name = station_name[:-1] if station_name.endswith("站") else station_name
-        result[station_name] = NAME_STATIONS[station_name] if station_name in NAME_STATIONS else {"error": "未检索到城市。"}
+        result[station_name] = NAME_STATIONS.get(station_name, {"error": "未检索到车站。"})
     return json.dumps(result, ensure_ascii=False)
 
 
 def tool_get_station_by_telecode(station_telecode: str) -> str:
     if station_telecode not in STATIONS:
-        return "Error: Station not found. "
+        raise ValueError(f"未检索到车站 {station_telecode}。")
     return json.dumps(STATIONS[station_telecode], ensure_ascii=False)
+
+
+def validate_ticket_args(date: str, flags: str, earliest: int, latest: int, sort: str, limit: int, minimum: int) -> None:
+    validate_date(date)
+    if not re.fullmatch(r"[GDZTKOFS]{0,8}", flags):
+        raise ValueError("train_filter_flags 只接受 GDZTKOFS 中的字符，最多 8 个。")
+    if not 0 <= earliest < latest <= 24:
+        raise ValueError("发车时间须满足 0 ≤ earliest_start_time < latest_start_time ≤ 24。")
+    if sort and sort not in TIME_COMPARETOR:
+        raise ValueError("sort_flag 只接受 startTime、arriveTime 或 duration。")
+    if limit < minimum:
+        raise ValueError(f"limited_num 不能小于 {minimum}。")
 
 
 def tool_get_tickets(
@@ -481,35 +592,29 @@ def tool_get_tickets(
     limited_num: int = 0,
     format: Literal["text", "csv", "json"] = "text",
 ) -> str:
-    if not check_date(date):
-        return "Error: The date cannot be earlier than today."
-
+    validate_ticket_args(date, train_filter_flags, earliest_start_time, latest_start_time, sort_flag, limited_num, 0)
+    init()
     from_station_code = parse_station_code(from_station)
     to_station_code = parse_station_code(to_station)
-    if from_station_code is None or to_station_code is None:
-        return f"Error: Station not found. from_station_result: {from_station_code}, to_station_result: {to_station_code}."
+    if not from_station_code or not to_station_code:
+        raise ValueError(f"未找到车站，请核对出发站 {from_station} 和到达站 {to_station}。")
 
-    cookies = get_cookie()
-    if not cookies:
-        return "Error: Get cookie failed. Check your network."
-
-    query_response = make_12306_request(
-        f"{API_BASE}/otn/leftTicket/query",
-        {
-            "leftTicketDTO.train_date": date,
-            "leftTicketDTO.from_station": from_station_code,
-            "leftTicketDTO.to_station": to_station_code,
-            "purpose_codes": "ADULT",
-        },
-        cookies=cookies,
-    )
-    if not query_response:
-        return "Error: Get tickets data failed. "
-    tickets_data = parse_tickets_data(query_response["data"]["result"])
-    try:
-        tickets_info = parse_tickets_info(tickets_data, query_response["data"]["map"])
-    except Exception:
-        return "Error: Parse tickets info failed. "
+    path, _ = query_paths()
+    params = {
+        "leftTicketDTO.train_date": date,
+        "leftTicketDTO.from_station": from_station_code,
+        "leftTicketDTO.to_station": to_station_code,
+        "purpose_codes": "ADULT",
+    }
+    response = make_12306_request(f"{API_BASE}/otn/{path}", params)
+    redirect = response.get("c_url")
+    if isinstance(redirect, str) and redirect != path and re.fullmatch(r"leftTicket/query[A-Za-z0-9]*", redirect):
+        response = make_12306_request(f"{API_BASE}/otn/{redirect}", params)
+    data = response.get("data")
+    if response.get("status") is False or not isinstance(data, dict) or not isinstance(data.get("result"), list):
+        raise RuntimeError(response.get("messages") or "12306 未返回有效的直达余票数据。")
+    tickets_data = parse_tickets_data(data["result"])
+    tickets_info = parse_tickets_info(tickets_data, data.get("map") or {}, date)
 
     filtered = filter_tickets_info(
         tickets_info,
@@ -543,23 +648,16 @@ def tool_get_interline_tickets(
     limited_num: int = 10,
     format: Literal["text", "json"] = "text",
 ) -> str:
-    if not check_date(date):
-        return "Error: The date cannot be earlier than today."
-
+    validate_ticket_args(date, train_filter_flags, earliest_start_time, latest_start_time, sort_flag, limited_num, 1)
+    init()
     from_station_code = parse_station_code(from_station)
     to_station_code = parse_station_code(to_station)
     middle_station_code = parse_station_code(middle_station)
-    if from_station_code is None or to_station_code is None or (middle_station != "" and middle_station_code is None):
-        return (
-            f"Error: Station not found. from_station_result: {from_station_code}, to_station_result: {to_station_code}, middle_station_result: {middle_station_code}"
-        )
+    if not from_station_code or not to_station_code or (middle_station and not middle_station_code):
+        raise ValueError("未找到车站，请核对出发站、到达站和中转站。")
 
-    cookies = get_cookie()
-    if not cookies:
-        return "Error: Get cookie failed. Check your network."
-
-    query_url = f"{API_BASE}{LCQUERY_PATH}"
-    limited_num = int(limited_num)
+    _, path = query_paths()
+    query_url = f"{API_BASE}{path}"
     interline_data: list[dict[str, Any]] = []
     query_params = {
         "train_date": date,
@@ -573,24 +671,25 @@ def tool_get_interline_tickets(
         "channel": "E",
     }
 
+    seen_indices = set()
     while len(interline_data) < limited_num:
-        query_response = make_12306_request(query_url, query_params, cookies=cookies)
-        if not query_response:
-            return "Error: request interline tickets data failed. "
-        if isinstance(query_response.get("data"), str):
-            return f"很抱歉，未查到相关的列车余票。({query_response.get('errorMsg', '')})"
-
-        data = query_response["data"]
-        interline_data.extend(data.get("middleList", []))
-        if data.get("can_query") == "N":
+        seen_indices.add(query_params["result_index"])
+        response = make_12306_request(query_url, query_params)
+        data = response.get("data")
+        if isinstance(data, str):
+            if response.get("errorMsg") or response.get("status") is False:
+                raise RuntimeError(response.get("errorMsg") or "中转查询失败。")
             break
-        query_params["result_index"] = str(data.get("result_index", "0"))
+        if response.get("status") is False or not isinstance(data, dict) or not isinstance(data.get("middleList"), list):
+            raise RuntimeError(response.get("errorMsg") or "12306 未返回有效的中转数据。")
+        page = data["middleList"]
+        interline_data.extend(page)
+        next_index = str(data.get("result_index") or "")
+        if not page or data.get("can_query") == "N" or not next_index or next_index in seen_indices:
+            break
+        query_params["result_index"] = next_index
 
-    try:
-        interline_info = parse_interlines_info(interline_data)
-    except Exception as error:
-        return f"Error: parse tickets info failed. {error}"
-
+    interline_info = parse_interlines_info(interline_data)
     filtered = filter_tickets_info(
         interline_info,
         train_filter_flags,
@@ -605,33 +704,34 @@ def tool_get_interline_tickets(
 
 
 def tool_get_train_route_stations(train_code: str, depart_date: str, format: Literal["text", "json"] = "text") -> str:
+    validate_date(depart_date, allow_past=True)
+    train_code = train_code.strip().upper()
+    if not train_code:
+        raise ValueError("车次号不能为空。")
     search_response = make_12306_request(
         f"{SEARCH_API_BASE}/search/v1/train/search",
         {"keyword": train_code, "date": depart_date.replace("-", "")},
     )
-    if not search_response or not search_response.get("data"):
-        return "很抱歉，未查询到对应车次。"
+    if search_response.get("status") is False:
+        raise RuntimeError(search_response.get("messages") or "车次搜索失败。")
+    matches = search_response.get("data") or []
+    train = next((item for item in matches if item.get("station_train_code") == train_code), None)
+    if not train:
+        return "[]" if format == "json" else "未查询到对应车次。"
 
-    cookies = get_cookie()
-    if not cookies:
-        return "Error: get cookie failed. Check your network."
-
-    search_data = search_response["data"][0]
-    query_response = make_12306_request(
+    make_12306_request(TICKETS_INIT_URL, return_text=True)
+    response = make_12306_request(
         f"{API_BASE}/otn/queryTrainInfo/query",
         {
-            "leftTicketDTO.train_no": search_data["train_no"],
+            "leftTicketDTO.train_no": train["train_no"],
             "leftTicketDTO.train_date": depart_date,
             "rand_code": "",
         },
-        cookies=cookies,
     )
-    if not query_response or query_response.get("data") is None:
-        return "Error: get train route stations failed. "
-
-    route_info = parse_route_stations_info(query_response["data"].get("data", []))
-    if not route_info:
-        return "未查询到相关车次信息。"
+    if response.get("status") is False:
+        raise RuntimeError(response.get("messages") or "经停查询失败。")
+    data = response.get("data") or {}
+    route_info = parse_route_stations_info(data.get("data") or [])
     return json.dumps(route_info, ensure_ascii=False) if format.lower() == "json" else format_route_stations_info(route_info)
 
 
@@ -653,13 +753,20 @@ def list_tools() -> dict[str, Any]:
 
 
 def run_tool(tool_name: Literal["list-tools", "refresh-cache", "get-current-date", "get-stations-code-in-city", "get-station-code-of-citys", "get-station-code-by-names", "get-station-by-telecode", "get-tickets", "get-interline-tickets", "get-train-route-stations"], **kwargs: Any) -> str:
-    init()
     if tool_name == "list-tools":
         return json.dumps(list_tools(), ensure_ascii=False)
     if tool_name == "refresh-cache":
         return tool_refresh_cache()
     if tool_name == "get-current-date":
         return tool_get_current_date()
+    if tool_name == "get-tickets":
+        return tool_get_tickets(**kwargs)
+    if tool_name == "get-interline-tickets":
+        return tool_get_interline_tickets(**kwargs)
+    if tool_name == "get-train-route-stations":
+        return tool_get_train_route_stations(**kwargs)
+
+    init()
     if tool_name == "get-stations-code-in-city":
         return tool_get_stations_code_in_city(kwargs["city"])
     if tool_name == "get-station-code-of-citys":
@@ -668,40 +775,6 @@ def run_tool(tool_name: Literal["list-tools", "refresh-cache", "get-current-date
         return tool_get_station_code_by_names(kwargs["station_names"])
     if tool_name == "get-station-by-telecode":
         return tool_get_station_by_telecode(kwargs["station_telecode"])
-    if tool_name == "get-tickets":
-        return tool_get_tickets(
-            date=kwargs["date"],
-            from_station=kwargs["from_station"],
-            to_station=kwargs["to_station"],
-            train_filter_flags=kwargs.get("train_filter_flags", ""),
-            earliest_start_time=kwargs.get("earliest_start_time", 0),
-            latest_start_time=kwargs.get("latest_start_time", 24),
-            sort_flag=kwargs.get("sort_flag", ""),
-            sort_reverse=kwargs.get("sort_reverse", False),
-            limited_num=kwargs.get("limited_num", 0),
-            format=kwargs.get("format", "text"),
-        )
-    if tool_name == "get-interline-tickets":
-        return tool_get_interline_tickets(
-            date=kwargs["date"],
-            from_station=kwargs["from_station"],
-            to_station=kwargs["to_station"],
-            middle_station=kwargs.get("middle_station", ""),
-            show_wz=kwargs.get("show_wz", False),
-            train_filter_flags=kwargs.get("train_filter_flags", ""),
-            earliest_start_time=kwargs.get("earliest_start_time", 0),
-            latest_start_time=kwargs.get("latest_start_time", 24),
-            sort_flag=kwargs.get("sort_flag", ""),
-            sort_reverse=kwargs.get("sort_reverse", False),
-            limited_num=kwargs.get("limited_num", 10),
-            format=kwargs.get("format", "text"),
-        )
-    if tool_name == "get-train-route-stations":
-        return tool_get_train_route_stations(
-            train_code=kwargs["train_code"],
-            depart_date=kwargs["depart_date"],
-            format=kwargs.get("format", "text"),
-        )
     raise KeyError(f"Unknown tool: {tool_name}")
 
 
@@ -712,7 +785,7 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("list-tools", help="List available tools")
     subparsers.add_parser(
         "refresh-cache",
-        help="Manually refresh local cache by re-running init() (stations data and lcquery path).",
+        help="Refresh station data and both ticket query paths.",
     )
     subparsers.add_parser("get-current-date", help="Get current date in Asia/Shanghai")
 
@@ -775,4 +848,6 @@ def _main() -> int:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     raise SystemExit(_main())

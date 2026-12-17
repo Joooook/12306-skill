@@ -1,2 +1,4 @@
 scripts/stations.json
 scripts/lcquery_path
+scripts/ticket_path
+__pycache__/
